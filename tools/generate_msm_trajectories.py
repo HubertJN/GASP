@@ -1,5 +1,12 @@
 """Generate short MSM trajectories from training configurations and store them in HDF5.
 
+Seeds are drawn from the training file stratified in the committor: p_B in
+[0, 1] is cut into `strata` equal-width bins and each bin gets the same number
+of seeds, drawn without replacement (a bin with too few configurations gives
+all of them and the shortfall goes to the others). Each seed's weight, the
+training-file fraction of its bin over the seed fraction of its bin, is stored
+so that counts can be reweighted to the training distribution.
+
 Each GASP call takes one seed configuration per GPU multiprocessor and runs
 `replicas` independent copies of each for `max(lags)` sweeps, keeping the frames
 at every lag. The run never resolves early: the thresholds are set outside the
@@ -11,10 +18,11 @@ Usage
 
 File layout (data/trajectories/trajectories_{beta:.3f}_{h:.3f}.hdf5)
 ----------------------------------------------------------------------
-attrs                 L, beta, h, replicas, rng_seed, source, gasp_commit, ...
+attrs                 L, beta, h, replicas, strata, rng_seed, source, gasp_commit, ...
 lags                  (n_lags,) int     sweeps at which frames were kept
 seed_index            (n_seeds,) int    row of each seed in the training file
 seed_attrs            (n_seeds, 4)      training attrs row: magnetisation, LGCS, p_B, p_B_err
+seed_weight           (n_seeds,) float  training fraction / seed fraction of the seed's p_B bin
 seed_grids            (n_seeds, L*L/8)  uint8, seed configuration as packed bits
 frames                (n_seeds, replicas, n_lags, L*L/8) uint8, packed bits
 run_seed              (n_runs,) uint64  RNG seed passed to GASP for each run
@@ -51,6 +59,7 @@ def parse_args():
     p.add_argument("--runs", type=int, default=50, help="GASP calls; seeds = runs * nsms")
     p.add_argument("--replicas", type=int, default=128, help="replicas per seed")
     p.add_argument("--lags", type=int, nargs="+", default=DEFAULT_LAGS)
+    p.add_argument("--strata", type=int, default=20, help="equal-width p_B bins for seed selection")
     p.add_argument("--rng-seed", type=int, default=0, help="seeds both seed selection and GASP")
     p.add_argument("--training", default=None, help="default data/gridstates_training_{beta}_{h}.hdf5")
     p.add_argument("--out", default=None, help="default data/trajectories/trajectories_{beta}_{h}.hdf5")
@@ -61,6 +70,37 @@ def pack(grids):
     """Pack (n, L, L) +-1 grids into (n, L*L/8) uint8, matching the training files."""
     n = grids.shape[0]
     return np.packbits((grids > 0).reshape(n, -1), axis=1, bitorder="little")
+
+
+def stratified_seeds(pb, n_seeds, strata, rng):
+    """Rows of the training file stratified in p_B, and the weight of each row.
+
+    Returns
+    -------
+    rows : numpy.ndarray of int, sorted
+    weight : numpy.ndarray, training fraction / seed fraction of each row's bin
+    """
+    bins = np.minimum((pb * strata).astype(int), strata - 1)
+    members = [np.flatnonzero(bins == b) for b in range(strata)]
+    take = np.zeros(strata, dtype=int)
+    remaining = n_seeds
+    # give each bin an equal share, capped at its size, until n_seeds are placed
+    while remaining > 0:
+        open_bins = [b for b in range(strata) if take[b] < len(members[b])]
+        if not open_bins:
+            raise ValueError(f"{n_seeds} seeds requested but only {len(pb)} training grids")
+        share = max(1, remaining // len(open_bins))
+        for b in open_bins:
+            add = min(share, len(members[b]) - take[b], remaining)
+            take[b] += add
+            remaining -= add
+            if remaining == 0:
+                break
+    rows = np.sort(np.concatenate(
+        [rng.choice(m, size=t, replace=False) for m, t in zip(members, take) if t]))
+    train_frac = np.bincount(bins, minlength=strata) / len(pb)
+    seed_frac = take / n_seeds
+    return rows, train_frac[bins[rows]] / seed_frac[bins[rows]]
 
 
 def git_commit():
@@ -80,7 +120,7 @@ def create_file(path, args, training_path, L, nsms):
         raise ValueError(f"{n_seeds} seeds requested but only {len(attrs)} training grids")
 
     rng = np.random.default_rng(args.rng_seed)
-    seed_index = np.sort(rng.choice(len(attrs), size=n_seeds, replace=False))
+    seed_index, seed_weight = stratified_seeds(attrs[:, 2], n_seeds, args.strata, rng)
     run_seed = rng.integers(1, 2**63, size=args.runs + 1, dtype=np.uint64)
     seed_grids, _, _ = load_into_array(training_path, indices=seed_index)
 
@@ -90,6 +130,7 @@ def create_file(path, args, training_path, L, nsms):
     with h5py.File(path, "w") as f:
         f.attrs.update({
             "L": L, "beta": args.beta, "h": args.h, "replicas": args.replicas, "nsms": nsms,
+            "strata": args.strata,
             "rng_seed": args.rng_seed, "source": str(training_path), "gasp_commit": git_commit(),
             "gpu_method": 2, "threads_per_block": 32,
             "created": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -97,6 +138,7 @@ def create_file(path, args, training_path, L, nsms):
         f["lags"] = lags
         f["seed_index"] = seed_index
         f["seed_attrs"] = attrs[seed_index]
+        f["seed_weight"] = seed_weight
         f["seed_grids"] = pack(seed_grids)
         f["run_seed"] = run_seed[:-1]
         f["run_done"] = np.zeros(args.runs, dtype=bool)
