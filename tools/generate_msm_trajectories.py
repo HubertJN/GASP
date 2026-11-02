@@ -63,11 +63,11 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--beta", type=float, required=True)
     p.add_argument("--h", type=float, required=True)
-    p.add_argument("--runs", type=int, default=50, help="GASP calls; seeds = runs * nsms")
+    p.add_argument("--runs", type=int, default=100, help="GASP calls; seeds = runs * nsms")
     p.add_argument("--replicas", type=int, default=128, help="replicas per seed")
     p.add_argument("--lags", type=int, nargs="+", default=DEFAULT_LAGS)
     p.add_argument("--strata", type=int, default=20, help="equal-width p_B bins for seed selection")
-    p.add_argument("--uniform-fraction", type=float, default=0.5,
+    p.add_argument("--uniform-fraction", type=float, default=0.7,
                    help="fraction of seeds spread evenly over the p_B bins")
     p.add_argument("--exp-scale", type=float, default=0.1,
                    help="p_B scale of the exponential that allocates the other seeds")
